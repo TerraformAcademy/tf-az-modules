@@ -1,0 +1,269 @@
+
+trigger: none
+pr: none
+
+parameters:
+  - name: azureServiceConnection
+    displayName: Azure Service Connection
+    type: string
+    default: 'sc-azure-platform'
+
+  - name: subscriptionId
+    displayName: Subscription ID
+    type: string
+    default: ''
+
+  - name: resourceGroup
+    displayName: Resource Group
+    type: string
+    default: ''
+
+  - name: storageAccount
+    displayName: Storage Account
+    type: string
+    default: ''
+
+  - name: runMigration
+    displayName: Run ADLS Gen2 Migration
+    type: boolean
+    default: false
+
+  - name: assignACL
+    displayName: Assign / Update ACL
+    type: boolean
+    default: false
+
+  - name: removeACL
+    displayName: Remove ACL Entries
+    type: boolean
+    default: false
+
+  - name: aclOperation
+    displayName: ACL Operation
+    type: string
+    default: update
+    values:
+      - get
+      - set
+      - update
+
+  - name: filesystem
+    displayName: ADLS Filesystem
+    type: string
+    default: ''
+
+  - name: directoryPath
+    displayName: Directory Path (empty for filesystem root)
+    type: string
+    default: ''
+
+  - name: recursive
+    displayName: Apply ACL recursively
+    type: boolean
+    default: false
+
+  - name: aclEntries
+    displayName: ACL Entries
+    type: string
+    default: 'user:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:rwx'
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+
+  # --------------------------------------------------
+  # 1. Validate runtime selections
+  # --------------------------------------------------
+
+  - task: Bash@3
+    displayName: Validate Pipeline Parameters
+    inputs:
+      targetType: inline
+      script: |
+        if [[ "${{ parameters.assignACL }}" == "True" && \
+              "${{ parameters.removeACL }}" == "True" ]]; then
+          echo "ERROR: Assign/Update and Remove ACL cannot run together."
+          exit 1
+        fi
+
+        if [[ "${{ parameters.runMigration }}" == "True" && \
+              ( "${{ parameters.assignACL }}" == "True" || \
+                "${{ parameters.removeACL }}" == "True" ) ]]; then
+          echo "WARNING: ACL operations will run after migration."
+          echo "Ensure migration has completed and the filesystem exists."
+        fi
+
+        echo "Pipeline parameters validated."
+
+  # --------------------------------------------------
+  # 2. HNS Migration - Validation
+  # --------------------------------------------------
+
+  - task: AzureCLI@2
+    displayName: Validate HNS Migration
+    condition: and(succeeded(), eq(${{ parameters.runMigration }}, true))
+    inputs:
+      azureSubscription: '${{ parameters.azureServiceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+
+        echo "Starting HNS migration validation..."
+
+        az storage account hns-migration start \
+          --type validation \
+          --name '${{ parameters.storageAccount }}' \
+          --resource-group '${{ parameters.resourceGroup }}'
+
+        echo "HNS validation completed successfully."
+
+  # --------------------------------------------------
+  # 3. HNS Migration - Actual Upgrade
+  # --------------------------------------------------
+
+  - task: AzureCLI@2
+    displayName: Execute HNS Migration
+    condition: and(succeeded(), eq(${{ parameters.runMigration }}, true))
+    inputs:
+      azureSubscription: '${{ parameters.azureServiceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+
+        echo "Starting HNS upgrade..."
+
+        az storage account hns-migration start \
+          --type upgrade \
+          --name '${{ parameters.storageAccount }}' \
+          --resource-group '${{ parameters.resourceGroup }}'
+
+        echo "HNS migration completed successfully."
+
+  # --------------------------------------------------
+  # 4. Get Existing ACLs
+  # --------------------------------------------------
+
+  - task: AzureCLI@2
+    displayName: Get Existing ACLs
+    condition: and(succeeded(), eq(${{ parameters.assignACL }}, true), eq('${{ parameters.aclOperation }}', 'get'))
+    inputs:
+      azureSubscription: '${{ parameters.azureServiceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+
+        args=(
+          --file-system '${{ parameters.filesystem }}'
+          --account-name '${{ parameters.storageAccount }}'
+          --auth-mode login
+          --output json
+        )
+
+        if [[ -n '${{ parameters.directoryPath }}' ]]; then
+          args+=(--path '${{ parameters.directoryPath }}')
+        fi
+
+        echo "Retrieving existing ACLs..."
+
+        az storage fs access show "${args[@]}"
+
+  # --------------------------------------------------
+  # 5. Set ACLs - Full Replacement
+  # --------------------------------------------------
+
+  - task: AzureCLI@2
+    displayName: Set ACLs - Replace Existing ACLs
+    condition: and(succeeded(), eq(${{ parameters.assignACL }}, true), eq('${{ parameters.aclOperation }}', 'set'))
+    inputs:
+      azureSubscription: '${{ parameters.azureServiceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+
+        args=(
+          --acl '${{ parameters.aclEntries }}'
+          --file-system '${{ parameters.filesystem }}'
+          --account-name '${{ parameters.storageAccount }}'
+          --auth-mode login
+        )
+
+        if [[ -n '${{ parameters.directoryPath }}' ]]; then
+          args+=(--path '${{ parameters.directoryPath }}')
+        fi
+
+        if [[ '${{ parameters.recursive }}' == 'True' ]]; then
+          echo "Applying ACL replacement recursively..."
+
+          az storage fs access set-recursive "${args[@]}"
+        else
+          echo "Replacing ACL on target path..."
+
+          az storage fs access set "${args[@]}"
+        fi
+
+  # --------------------------------------------------
+  # 6. Update ACLs - Incremental Changes
+  # --------------------------------------------------
+
+  - task: AzureCLI@2
+    displayName: Update ACLs - Preserve Existing Entries
+    condition: and(succeeded(), eq(${{ parameters.assignACL }}, true), eq('${{ parameters.aclOperation }}', 'update'))
+    inputs:
+      azureSubscription: '${{ parameters.azureServiceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+
+        args=(
+          --acl '${{ parameters.aclEntries }}'
+          --file-system '${{ parameters.filesystem }}'
+          --account-name '${{ parameters.storageAccount }}'
+          --auth-mode login
+        )
+
+        if [[ -n '${{ parameters.directoryPath }}' ]]; then
+          args+=(--path '${{ parameters.directoryPath }}')
+        fi
+
+        echo "Updating specified ACL entries..."
+
+        az storage fs access update-recursive "${args[@]}"
+
+        echo "ACL update completed."
+
+  # --------------------------------------------------
+  # 7. Remove ACL Entries
+  # --------------------------------------------------
+
+  - task: AzureCLI@2
+    displayName: Remove ACL Entries
+    condition: and(succeeded(), eq(${{ parameters.removeACL }}, true), eq(${{ parameters.assignACL }}, false))
+    inputs:
+      azureSubscription: '${{ parameters.azureServiceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+
+        args=(
+          --acl '${{ parameters.aclEntries }}'
+          --file-system '${{ parameters.filesystem }}'
+          --account-name '${{ parameters.storageAccount }}'
+          --auth-mode login
+        )
+
+        if [[ -n '${{ parameters.directoryPath }}' ]]; then
+          args+=(--path '${{ parameters.directoryPath }}')
+        fi
+
+        echo "Removing specified ACL entries recursively..."
+
+        az storage fs access remove-recursive "${args[@]}"
+
+        echo "ACL removal completed."
