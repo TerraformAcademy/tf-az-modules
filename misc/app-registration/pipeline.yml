@@ -1,0 +1,28 @@
+- job: CAMT54_Security_Infra_Changes
+  displayName: CAMT54 Security Infra Changes
+  condition: eq(${{ parameters.createCamt54AppServiceSecurityInfra }}, true)
+
+  pool:
+    name: Private Pool Deployment Docker
+
+  steps:
+    - checkout: self
+      path: ./s
+
+    # Invoke bash script to create app registration, expose api, create service principal, assign app role to ADF MSI and c
+    - task: AzureCLI@2
+      displayName: 'Register CAMT54 App Service in Entra ID'
+      inputs:
+        azureSubscription: '${{ variables.ResourceGroupName }}'
+        scriptType: 'bash'
+        scriptPath: 'scripts/create-camt54-generator-app-security-infra.sh'
+        workingDirectory: '$(System.DefaultWorkingDirectory)'
+        arguments: >
+          ${{ variables.Env }}
+          ${{ variables.apiScopeValue }}
+          ${{ variables.apiAppRoleValue }}
+          ${{ variables.adfUserManagedIdentityObjectId }}
+          ${{ variables.ResourceGroupName }}
+          ${{ variables.camt54AppServiceName }}
+          ${{ variables.camt54AppServiceUAMI }}
+          ${{ variables.SubscriptionId }}
