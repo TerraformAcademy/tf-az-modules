@@ -83,37 +83,65 @@ echo "API Service Principal Object ID: $apiSpId"
 
 ### 3. Expose API scope + add appRole ###
 
-scopeId=$(uuidgen)
-roleId=$(uuidgen)
+application=$(
+  az rest --method GET \
+    --uri "https://graph.microsoft.com/v1.0/applications/$objectId?%24select=api,appRoles"
+)
+
+scopeId=$(echo "$application" | jq -r --arg value "$apiScopeValue" '[.api.oauth2PermissionScopes[]? | select(.value == $value) | .id][0] // empty')
+roleId=$(echo "$application" | jq -r --arg value "$apiAppRoleValue" '[.appRoles[]? | select(.value == $value) | .id][0] // empty')
+
+existingScopes=$(echo "$application" | jq -c '.api.oauth2PermissionScopes // []')
+existingRoles=$(echo "$application" | jq -c '.appRoles // []')
+
+if [[ -z "$scopeId" ]]; then
+  scopeId=$(uuidgen)
+  newScope=$(jq -cn \
+    --arg id "$scopeId" \
+    --arg value "$apiScopeValue" \
+    '{
+      id: $id,
+      value: $value,
+      type: "User",
+      isEnabled: true,
+      adminConsentDisplayName: "Access API",
+      adminConsentDescription: "Allow ADF to access API",
+      userConsentDisplayName: "Access API",
+      userConsentDescription: "Allow ADF to access API"
+    }')
+  existingScopes=$(jq -cn --argjson existing "$existingScopes" --argjson addition "$newScope" '$existing + [$addition]')
+fi
+
+if [[ -z "$roleId" ]]; then
+  roleId=$(uuidgen)
+  newRole=$(jq -cn \
+    --arg id "$roleId" \
+    --arg value "$apiAppRoleValue" \
+    '{
+      id: $id,
+      value: $value,
+      allowedMemberTypes: ["Application"],
+      displayName: "ADF Caller",
+      description: "Allows ADF to call API",
+      isEnabled: true
+    }')
+  existingRoles=$(jq -cn --argjson existing "$existingRoles" --argjson addition "$newRole" '$existing + [$addition]')
+fi
+
+if [[ -n "${newScope:-}" || -n "${newRole:-}" ]]; then
+  patchBody=$(echo "$application" | jq -c \
+    --argjson scopes "$existingScopes" \
+    --argjson roles "$existingRoles" \
+    '.api = ((.api // {}) + {oauth2PermissionScopes: $scopes}) | .appRoles = $roles | {api: .api, appRoles: .appRoles}')
+
+  az rest --method PATCH \
+    --uri "https://graph.microsoft.com/v1.0/applications/$objectId" \
+    --headers "Content-Type=application/json" \
+    --body "$patchBody"
+fi
 
 echo "scopeId: $scopeId"
 echo "roleId: $roleId"
-
-az rest --method PATCH \
-  --uri "https://graph.microsoft.com/v1.0/applications/$objectId" \
-  --headers "Content-Type=application/json" \
-  --body "{
-    \"api\": {
-      \"oauth2PermissionScopes\": [{
-        \"id\": \"$scopeId\",
-        \"value\": \"$apiScopeValue\",
-        \"type\": \"User\",
-        \"isEnabled\": true,
-        \"adminConsentDisplayName\": \"Access API\",
-        \"adminConsentDescription\": \"Allow ADF to access API\",
-        \"userConsentDisplayName\": \"Access API\",
-        \"userConsentDescription\": \"Allow ADF to access API\"
-      }],
-      \"appRoles\": [{
-        \"id\": \"$roleId\",
-        \"value\": \"$apiAppRoleValue\",
-        \"allowedMemberTypes\": [\"Application\"],
-        \"displayName\": \"ADF Caller\",
-        \"description\": \"Allows ADF to call API\",
-        \"isEnabled\": true
-      }]
-    }
-  }"
 
 ### 4. Assign API App Role to ADF User Managed Identity ###
 
@@ -151,7 +179,7 @@ if [[ -z "$roleId" ]]; then
 fi
 
 az rest --method POST \
-  --uri "https://graph.microsoft.com/v1.0/servicePrincipals/$apiSpId/appRoleAssignments" \
+  --uri "https://graph.microsoft.com/v1.0/servicePrincipals/$principalIdOfUMI/appRoleAssignments" \
   --body "{
     \"principalId\": \"$principalIdOfUMI\",
     \"resourceId\": \"$apiSpId\",
